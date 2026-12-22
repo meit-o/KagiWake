@@ -6,8 +6,6 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { CosmosClient } from "@azure/cosmos";
 import pg from "pg";
-import { cert, getApps, initializeApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dataDir = process.env.VERCEL ? "/tmp/kagiwake-data" : path.join(__dirname, "data");
@@ -19,24 +17,34 @@ const memberColors = ["#2563eb", "#c2410c", "#7c3aed", "#ca8a04", "#be123c", "#4
 const firebaseProjectId = process.env.FIREBASE_PROJECT_ID || "";
 const firebaseClientEmail = process.env.FIREBASE_CLIENT_EMAIL || "";
 const firebasePrivateKey = (process.env.FIREBASE_PRIVATE_KEY || "").replace(/\\n/g, "\n");
-let firebaseAdminAuth = null;
-if (firebaseProjectId && firebaseClientEmail && firebasePrivateKey) {
-  try {
-    firebaseAdminAuth = getAuth(
-      getApps()[0] ||
-        initializeApp({
-          credential: cert({
-            projectId: firebaseProjectId,
-            clientEmail: firebaseClientEmail,
-            privateKey: firebasePrivateKey
-          })
-        })
-    );
-  } catch (error) {
-    // A malformed FIREBASE_PRIVATE_KEY must not crash every API route;
-    // Google login just stays unavailable until it is fixed.
-    console.error("Firebase Admin init failed; Google login disabled.", error);
+// firebase-admin is loaded lazily: its dependency chain (jwks-rsa -> jose)
+// crashes at import time on Vercel's Node runtime with ERR_REQUIRE_ESM,
+// which took down every API route including plain signup/login.
+let firebaseAdminAuthPromise = null;
+function getFirebaseAdminAuth() {
+  if (!firebaseProjectId || !firebaseClientEmail || !firebasePrivateKey) {
+    return Promise.resolve(null);
   }
+  if (!firebaseAdminAuthPromise) {
+    firebaseAdminAuthPromise = (async () => {
+      const { cert, getApps, initializeApp } = await import("firebase-admin/app");
+      const { getAuth } = await import("firebase-admin/auth");
+      return getAuth(
+        getApps()[0] ||
+          initializeApp({
+            credential: cert({
+              projectId: firebaseProjectId,
+              clientEmail: firebaseClientEmail,
+              privateKey: firebasePrivateKey
+            })
+          })
+      );
+    })().catch((error) => {
+      console.error("Firebase Admin init failed; Google login disabled.", error);
+      return null;
+    });
+  }
+  return firebaseAdminAuthPromise;
 }
 
 const defaultStore = {
@@ -537,6 +545,7 @@ app.post("/api/auth/login", async (request, response, next) => {
 
 app.post("/api/auth/firebase", async (request, response, next) => {
   try {
+    const firebaseAdminAuth = await getFirebaseAdminAuth();
     if (!firebaseAdminAuth) {
       throw httpError(503, "Firebase認証のサーバー設定がありません。");
     }
