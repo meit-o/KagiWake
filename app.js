@@ -5,11 +5,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { CosmosClient } from "@azure/cosmos";
+import pg from "pg";
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const dataDir = path.join(__dirname, "data");
+const dataDir = process.env.VERCEL ? "/tmp/kagiwake-data" : path.join(__dirname, "data");
 const storePath = path.join(dataDir, "store.json");
 const distDir = path.join(__dirname, "dist");
 
@@ -148,11 +149,82 @@ async function setupCosmosStore() {
   console.log(`Storage: Azure Cosmos DB (database: ${cosmosDatabaseName}, container: ${cosmosContainerName}).`);
 }
 
-if (useCosmos) {
-  await setupCosmosStore();
-} else {
-  await setupFileStore();
+const databaseUrl = process.env.DATABASE_URL || "";
+let storageMode = "uninitialized";
+let storageError = null;
+let storageReady = null;
+
+async function setupPostgresStore() {
+  const pool = new pg.Pool({
+    connectionString: databaseUrl,
+    ssl: databaseUrl.includes("localhost") ? false : { rejectUnauthorized: false }
+  });
+  await pool.query(
+    "CREATE TABLE IF NOT EXISTS kagiwake_state (id text PRIMARY KEY, data jsonb NOT NULL)"
+  );
+  readStore = async function readStore() {
+    const { rows } = await pool.query("SELECT data FROM kagiwake_state WHERE id = $1", [STATE_DOC_ID]);
+    if (!rows[0]) {
+      await writeStore(defaultStore);
+      return structuredClone(defaultStore);
+    }
+    const parsed = rows[0].data;
+    return {
+      users: Array.isArray(parsed.users) ? parsed.users : [],
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      groups: Array.isArray(parsed.groups) ? parsed.groups : []
+    };
+  };
+  writeStore = async function writeStore(store) {
+    await pool.query(
+      "INSERT INTO kagiwake_state (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data",
+      [STATE_DOC_ID, JSON.stringify(store)]
+    );
+  };
+  console.log("Storage: Postgres (DATABASE_URL).");
 }
+
+// Lazy init: a storage setup failure must not crash the whole function
+// (that is what made signup return FUNCTION_INVOCATION_FAILED on Vercel).
+// Fall back to file storage (/tmp on Vercel) so the API stays up, and
+// report the mode on /api/health.
+function ensureStorage() {
+  if (!storageReady) {
+    storageReady = (async () => {
+      try {
+        if (databaseUrl) {
+          await setupPostgresStore();
+          storageMode = "postgres";
+        } else if (useCosmos) {
+          await setupCosmosStore();
+          storageMode = "cosmos";
+        } else {
+          await setupFileStore();
+          storageMode = process.env.VERCEL ? "tmp-file (ephemeral)" : "local-file";
+        }
+      } catch (error) {
+        console.error("Storage setup failed, falling back to file storage.", error);
+        storageError = `${error.code || error.name || "Error"}: ${String(error.message || error).slice(0, 300)}`;
+        await setupFileStore();
+        storageMode = process.env.VERCEL ? "tmp-file (ephemeral, fallback)" : "local-file (fallback)";
+      }
+    })();
+  }
+  return storageReady;
+}
+
+app.use("/api", async (_request, _response, next) => {
+  try {
+    await ensureStorage();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/health", (_request, response) => {
+  response.json({ ok: true, storage: storageMode, storageError });
+});
 
 // ---------------------------------------------------------------------------
 // helpers
