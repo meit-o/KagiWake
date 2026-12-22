@@ -151,6 +151,7 @@ async function setupCosmosStore() {
 
 const databaseUrl = process.env.DATABASE_URL || "";
 let storageMode = "uninitialized";
+let storageError = null;
 let storageReady = null;
 
 async function setupPostgresStore() {
@@ -203,6 +204,7 @@ function ensureStorage() {
         }
       } catch (error) {
         console.error("Storage setup failed, falling back to file storage.", error);
+        storageError = `${error.code || error.name || "Error"}: ${String(error.message || error).slice(0, 300)}`;
         await setupFileStore();
         storageMode = process.env.VERCEL ? "tmp-file (ephemeral, fallback)" : "local-file (fallback)";
       }
@@ -221,7 +223,7 @@ app.use("/api", async (_request, _response, next) => {
 });
 
 app.get("/api/health", (_request, response) => {
-  response.json({ ok: true, storage: storageMode });
+  response.json({ ok: true, storage: storageMode, storageError });
 });
 
 // ---------------------------------------------------------------------------
