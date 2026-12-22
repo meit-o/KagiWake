@@ -19,19 +19,25 @@ const memberColors = ["#2563eb", "#c2410c", "#7c3aed", "#ca8a04", "#be123c", "#4
 const firebaseProjectId = process.env.FIREBASE_PROJECT_ID || "";
 const firebaseClientEmail = process.env.FIREBASE_CLIENT_EMAIL || "";
 const firebasePrivateKey = (process.env.FIREBASE_PRIVATE_KEY || "").replace(/\\n/g, "\n");
-const firebaseAdminAuth =
-  firebaseProjectId && firebaseClientEmail && firebasePrivateKey
-    ? getAuth(
-        getApps()[0] ||
-          initializeApp({
-            credential: cert({
-              projectId: firebaseProjectId,
-              clientEmail: firebaseClientEmail,
-              privateKey: firebasePrivateKey
-            })
+let firebaseAdminAuth = null;
+if (firebaseProjectId && firebaseClientEmail && firebasePrivateKey) {
+  try {
+    firebaseAdminAuth = getAuth(
+      getApps()[0] ||
+        initializeApp({
+          credential: cert({
+            projectId: firebaseProjectId,
+            clientEmail: firebaseClientEmail,
+            privateKey: firebasePrivateKey
           })
-      )
-    : null;
+        })
+    );
+  } catch (error) {
+    // A malformed FIREBASE_PRIVATE_KEY must not crash every API route;
+    // Google login just stays unavailable until it is fixed.
+    console.error("Firebase Admin init failed; Google login disabled.", error);
+  }
+}
 
 const defaultStore = {
   users: [],
@@ -192,11 +198,18 @@ function ensureStorage() {
   if (!storageReady) {
     storageReady = (async () => {
       try {
+        const withTimeout = (promise, ms) =>
+          Promise.race([
+            promise,
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error(`storage setup timed out after ${ms}ms`)), ms)
+            )
+          ]);
         if (databaseUrl) {
-          await setupPostgresStore();
+          await withTimeout(setupPostgresStore(), 8000);
           storageMode = "postgres";
         } else if (useCosmos) {
-          await setupCosmosStore();
+          await withTimeout(setupCosmosStore(), 8000);
           storageMode = "cosmos";
         } else {
           await setupFileStore();
